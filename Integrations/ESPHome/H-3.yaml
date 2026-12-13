@@ -1,11 +1,20 @@
+# Smart firmware: automatic light sleep. The ornament stays on Wi-Fi and
+# connected to Home Assistant, and the chip sleeps between Wi-Fi beacons
+# whenever nothing keeps it awake. It stays awake while any of these hold:
+#   - a light effect or a song is playing, or a button or light changed in the
+#     last 3 s; a steady light does not count
+#   - Bluetooth is on (Bluetooth Proxy switch on, Improv offered, or Wi-Fi
+#     up for less than 60 s)
+#   - Wi-Fi is not connected, for the first 10 minutes (see wifi_outage)
+#   - a computer is connected over USB, so measure on batteries
+# The Awake Reason entity shows which one.
+
 substitutions:
   # Manifest bases: stable=Pages, beta=release assets
   stable_manifest_base: "https://apolloautomation.github.io/H-3"
   beta_manifest_base: "https://github.com/ApolloAutomation/H-3/releases/download/beta-fw"
   ota_stable_manifest: "${stable_manifest_base}/firmware/manifest.json"
   ota_beta_manifest: "${beta_manifest_base}/manifest-standard.json"
-  # Quiet gap that ends a run of short BOOT presses
-  boot_click_gap: "700ms"
 
 esphome:
   name: "apollo-h-3"
@@ -19,8 +28,9 @@ esphome:
     name: "ApolloAutomation.H-3"
     version: "${version}"
 
-  # improv_ble (renamed from esp32_improv) needs 2026.10
-  min_version: 2026.10.0
+  # Before 2026.12 the LED driver keeps the chip out of light sleep
+  # (esphome/esphome#22631)
+  min_version: 2026.12.0
   on_boot:
     - priority: 500
       then:
@@ -31,32 +41,7 @@ esphome:
     - priority: -100
       then:
         - script.execute: apply_ota_source
-    # H-3 is opt-in for deep sleep
-    - priority: 800
-      then:
-        - lambda: |-
-            id(deep_sleep_1).prevent_deep_sleep();
-
-    # Core.yaml's on_value already converts at boot
-    - priority: -100
-      then:
-        - if:
-            condition:
-              or:
-                - binary_sensor.is_on: ota_mode
-                - switch.is_on: prevent_sleep
-            then:
-              - lambda: |-
-                  ESP_LOGW("Apollo", "Deep sleep stays disabled (Prevent Sleep on or OTA mode)");
-                  id(deep_sleep_1).prevent_deep_sleep();
-            else:
-              - lambda: |-
-                  ESP_LOGI("Apollo", "Deep sleep opted in - enabling automatic sleep");
-                  id(deep_sleep_1).allow_deep_sleep();
-    # Decoding lives in Core.yaml's wake_decoder
-    - priority: -100
-      then:
-        - script.execute: wake_decoder
+        - script.execute: wifi_outage
     - priority: -10
       then:
         - if:
@@ -75,6 +60,39 @@ esphome:
                   continuous: true
             else:
               - esp32_ble_tracker.stop_scan:
+  # Every 16 ms while awake and about once a second while light sleep is
+  # allowed, without waking the chip for it as an interval would
+  on_loop:
+    - lambda: |-
+        const char *reason = nullptr;
+        if (id(rtttl_buzzer).is_playing())
+          reason = "Sound";
+        else if (!id(wifi_component).is_connected() && !id(wifi_component).is_disabled())
+          reason = "No Wi-Fi";
+        else if (id(ble_stack).is_active())
+          reason = "Bluetooth";
+        reason = id(light_sleep).update(reason);
+        if (id(awake_reason).state != reason)
+          id(awake_reason).publish_state(reason);
+    # Bluetooth keeps the chip awake, so it is only on for the proxy, and for
+    # Improv while Wi-Fi is down and for 60 s after it connects. Always off once
+    # wifi_outage stops offering setup.
+    - if:
+        condition:
+          and:
+            - lambda: "return !id(setup_closed);"
+            - or:
+                - switch.is_on: bluetooth_proxy_switch
+                - lambda: "return id(ble_improv).is_active();"
+                - not:
+                    for:
+                      time: 60s
+                      condition:
+                        wifi.connected:
+        then:
+          - ble.enable:
+        else:
+          - ble.disable:
   on_shutdown:
     - light.turn_off: all_lights
     - light.turn_off: body_light
@@ -88,8 +106,33 @@ dashboard_import:
   package_import_url: github://ApolloAutomation/H-3/Integrations/ESPHome/H-3.yaml
   import_full_config: false
 
-deep_sleep:
-  sleep_duration: 24h
+esp32:
+  framework:
+    # 2026.12 defaults to 6.1.1, which can crash in light sleep
+    # (espressif/esp-idf#19473, esphome/esphome#24044)
+    version: 5.5.6
+
+# Relative to this file, also when Take Control loads it from GitHub
+external_components:
+  - source:
+      type: local
+      # Looked up in the user's config folder first, so not just "components"
+      path: apollo_components
+
+apollo_light_sleep:
+  id: light_sleep
+  buttons: [back_button_1, back_button_2, back_button_3, reset_button]
+
+power_management:
+  - platform: esp32_power_management
+    enable_light_sleep: true
+    # Keep the GPIO, RMT and LEDC peripherals powered in light sleep: GPIO
+    # wake is not available otherwise, and the button pulldowns and LED power
+    # output must hold.
+    power_down_peripherals: false
+
+esp32_ble:
+  id: ble_stack
 
 ota:
   - platform: esphome
@@ -140,7 +183,11 @@ wifi:
   reboot_timeout: 0s
   # Boot-time check runs before Wi-Fi is up; retry once connected
   on_connect:
+    - script.stop: wifi_outage
+    - lambda: "id(setup_closed) = false;"
     - component.update: update_http_request
+  on_disconnect:
+    - script.execute: wifi_outage
   ap:
     ssid: "Apollo H3 Hotspot"
 
@@ -159,11 +206,19 @@ web_server:
   version: 3
 
 globals:
-  # Short BOOT presses waiting for boot_click_resolve
-  - id: boot_clicks
-    type: uint8_t
+  # How often it is checked for a change to save; 1 s would wake the chip
+  - id: !extend runTest
+    update_interval: 60s
+  # A wrong password sent through Improv clears has_sta() until Wi-Fi restarts
+  - id: network_saved
+    type: bool
     restore_value: no
-    initial_value: "0"
+    initial_value: "false"
+  # Set by wifi_outage once it stops offering Wi-Fi setup
+  - id: setup_closed
+    type: bool
+    restore_value: no
+    initial_value: "false"
 
 # Drives hat zone; must be a BinaryOutput
 output:
@@ -171,13 +226,10 @@ output:
     type: binary
     id: improv_status_led
     write_action:
-      # LED checks need all 37 green, and the sleep feedback the whole
-      # ornament; the blink resumes on its next toggle
+      # LED checks need all 37 green; the blink resumes on its next toggle
       - if:
           condition:
-            lambda: |-
-              return !id(testScript).is_running() && !id(lightTest).is_running() &&
-                     !id(sleep_mode_feedback).is_running();
+            lambda: 'return !id(testScript).is_running() && !id(lightTest).is_running();'
           then:
             - if:
                 condition:
@@ -202,6 +254,8 @@ api:
       variables:
         song_str: string
       then:
+        # Songs do this by turning lights on
+        - lambda: 'id(light_sleep).poke("sound");'
         - rtttl.play:
             rtttl: !lambda 'return song_str;'
     - action: play_song_1
@@ -224,17 +278,8 @@ api:
         - script.execute: play_song_6
   reboot_timeout: 0s
   on_client_connected:
-    then:
-      - delay: 5s
-      - if:
-          condition:
-            or:
-              - binary_sensor.is_on: ota_mode
-              - switch.is_on: prevent_sleep
-          then:
-            - lambda: |-
-                ESP_LOGW("Apollo", "Preventing Deep Sleep Due To OTA Or Switch");
-                id(deep_sleep_1).prevent_deep_sleep();
+    - component.update: ink_ha_connected
+
 number:
   # Sets the cap Core.yaml gives all 37 LEDs; H-3D keeps it fixed
   - platform: template
@@ -251,6 +296,7 @@ number:
     mode: slider
     optimistic: true
     restore_value: true
+    update_interval: never
     on_value:
       - lambda: |-
           // Also runs at boot, before the lights are set up: only the
@@ -267,6 +313,7 @@ number:
                 !light->is_transitioning()) {
               out->update_state(light);
               out->schedule_show();
+              id(light_sleep).poke("LED brightness");
             }
           }
 
@@ -295,26 +342,12 @@ button:
     entity_category: "config"
     on_press:
       - logger.log: "Applying firmware update for the selected channel"
-      # A pending grace window must not release sleep mid-sequence
-      - script.stop: sleep_grace_period
-      # OTA download needs the device awake for its whole duration.
-      - lambda: |-
-          id(deep_sleep_1).prevent_deep_sleep();
       - delay: 3s
       - script.execute: apply_ota_source
       - script.wait: apply_ota_source
       # Give async manifest fetch time to land
       - delay: 5s
-      # Re-assert: another holder may have released sleep during the wait.
-      # perform() only queues the flash; it runs, blocking, on the next loop
-      # pass, and a successful flash reboots.
-      - lambda: |-
-          id(deep_sleep_1).prevent_deep_sleep();
-          id(update_http_request).perform(true);
-      # Hand sleep back through the normal grace window. Its delay cannot
-      # fire before the queued flash has finished or failed, and
-      # resumeSleep keeps the Prevent Sleep / OTA Mode guards.
-      - script.execute: sleep_grace_period
+      - lambda: id(update_http_request).perform(true);
 
   # Recovery entities; support asks for these first
   - platform: restart
@@ -337,54 +370,30 @@ switch:
     entity_category: "config"
     restore_mode: RESTORE_DEFAULT_OFF
     optimistic: true
+    # If Bluetooth was off, scanning starts once it is up
     on_turn_on:
       - esp32_ble_tracker.start_scan:
           continuous: true
     on_turn_off:
       - esp32_ble_tracker.stop_scan:
 
-  - platform: template
-    name: "Prevent Sleep"
-    id: prevent_sleep
-    icon: mdi:sleep
-    restore_mode: RESTORE_DEFAULT_ON
-    optimistic: true
-    entity_category: "config"
-    on_turn_on:
-      then:
-        - lambda: |-
-            id(deep_sleep_1).prevent_deep_sleep();
-    on_turn_off:
-      then:
-        - if:
-            condition:
-              binary_sensor.is_off: ota_mode
-            then:
-              - lambda: |-
-                  id(deep_sleep_1).allow_deep_sleep();
-
 binary_sensor:
   - platform: status
     name: Online
     id: ink_ha_connected
-  - platform: homeassistant
-    name: "OTA Mode"
-    id: ota_mode
-    # Mirrors an HA helper; never dashboard material
-    entity_category: "diagnostic"
-    entity_id: input_boolean.apollo_ota_mode
-    on_press:
-      then:
-        - lambda: |-
-            id(deep_sleep_1).prevent_deep_sleep();
-    on_release:
-      then:
-        - if:
-            condition:
-              switch.is_off: prevent_sleep
-            then:
-              - lambda: |-
-                  id(deep_sleep_1).allow_deep_sleep();
+    # The default of 1 s would wake the chip that often
+    update_interval: 60s
+  # TODO: remove these four once esphome/esphome#21074 is merged and released.
+  # Until then apollo_light_sleep owns the button interrupts, as ESPHome's
+  # own cannot wake the chip; it wakes the main loop, which reads the pins.
+  - id: !extend back_button_1
+    use_interrupt: false
+  - id: !extend back_button_2
+    use_interrupt: false
+  - id: !extend back_button_3
+    use_interrupt: false
+  - id: !extend reset_button
+    use_interrupt: false
 
 sensor:
   - platform: wifi_signal
@@ -430,6 +439,13 @@ text_sensor:
     id: apollo_firmware_version
     update_interval: never
     entity_category: "diagnostic"
+  # Sent only when it changes, so it costs nothing while asleep
+  - platform: template
+    id: awake_reason
+    name: "Awake Reason"
+    icon: mdi:sleep-off
+    entity_category: "diagnostic"
+    update_interval: never
 
 script:
   - id: apply_ota_source
@@ -447,7 +463,7 @@ script:
     then:
       - if:
           condition:
-            - lambda: 'return id(ink_ha_connected).state;'
+            - api.connected
           then:
             - logger.log: "Apollo Automation: Connected To HA"
             - light.turn_on:
@@ -470,6 +486,8 @@ script:
                       blue: 0%
                 else:
                   - logger.log: "Apollo Automation: Not Connected To Wifi"
+                  # Offer setup again
+                  - script.execute: wifi_outage
                   - light.turn_on:
                       id: body_light
                       brightness: 80%
@@ -478,150 +496,62 @@ script:
                       blue: 0%
       - delay: 5s
       - light.turn_off: body_light
-  - id: ShouldSleep
-    then:
-      - if:
-          condition:
-            or:
-              - binary_sensor.is_on: ota_mode
-              - switch.is_on: prevent_sleep
-          then:
-            - lambda: |-
-                ESP_LOGW("Apollo", "Preventing Deep Sleep Due To OTA On Boot");
-                id(deep_sleep_1).prevent_deep_sleep();
-          else:
-            - deep_sleep.enter:
-                id: deep_sleep_1
-  # Same guards as prevent_sleep on_turn_off
-  - id: resumeSleep
-    then:
-      - if:
-          condition:
-            and:
-              - binary_sensor.is_off: ota_mode
-              - switch.is_off: prevent_sleep
-          then:
-            - lambda: |-
-                id(deep_sleep_1).allow_deep_sleep();
 
-  # Short BOOT press from Core.yaml: 1-2 presses = status + light test,
-  # 3 or more = toggle Prevent Sleep. Resolved once the presses stop, so a
-  # triple press never starts the light test.
-  - id: boot_short_press
-    then:
-      # Under 30ms is contact bounce; GPIO9 has no debounce filter
-      - if:
-          condition:
-            lambda: 'return (millis() - id(button_press_timestamp)) >= 30;'
-          then:
-            - lambda: 'if (id(boot_clicks) < 255) id(boot_clicks)++;'
-            - script.execute: boot_click_resolve
-
-  - id: boot_click_resolve
-    # restart: every press pushes the decision back
+  # Runs while Wi-Fi is down. Searching for the network, the hotspot and Improv
+  # keep the chip awake and would empty the batteries in about a day, so they
+  # end after 10 minutes, or up to 20 while someone uses them. From then on Wi-Fi
+  # is off except for a short try every 10 minutes, too short for the hotspot and
+  # Improv to start (90 s).
+  # A computer on USB keeps Wi-Fi on: no batteries to save, and Improv over USB
+  # needs it.
+  - id: wifi_outage
+    # restart: a BOOT press offers setup for another 10 minutes
     mode: restart
     then:
-      - delay: ${boot_click_gap}
-      - if:
+      - lambda: "id(setup_closed) = false;"
+      - wifi.enable:
+      - lambda: "id(network_saved) |= id(wifi_component).has_sta();"
+      - delay: 10min
+      # 60 s, because the hotspot can go down while new credentials are tried
+      - wait_until:
           condition:
-            binary_sensor.is_on: reset_button
+            for:
+              time: 60s
+              condition:
+                lambda: "return !id(light_sleep).setup_in_use();"
+          timeout: 10min
+      - while:
+          condition:
+            not:
+              wifi.connected:
           then:
-            # Still held: keep the count. A short release counts it and
-            # restarts this script; a hold (3s+) or a swallowed press does
-            # not, so still running after the release means the run is over
+            - wait_until:
+                lambda: "return !id(light_sleep).usb_connected();"
+            - lambda: |-
+                id(setup_closed) = true;
+                // Or it would be offered again when Bluetooth comes back
+                id(ble_improv).stop();
+            - wifi.disable:
             - wait_until:
                 condition:
-                  binary_sensor.is_off: reset_button
-            - lambda: 'id(boot_clicks) = 0;'
-          else:
+                  lambda: "return id(light_sleep).usb_connected();"
+                timeout: 10min
+            # Without a saved network there is nothing to try
             - if:
                 condition:
-                  lambda: 'return id(boot_clicks) >= 3;'
+                  lambda: "return id(network_saved) || id(wifi_component).has_sta() || id(light_sleep).usb_connected();"
                 then:
-                  - lambda: 'id(boot_clicks) = 0;'
-                  - script.execute: toggle_prevent_sleep
-                else:
-                  - lambda: 'id(boot_clicks) = 0;'
-                  # script.wait, not delay(): delay blocks loop()
-                  - script.execute: statusCheck
-                  - script.wait: statusCheck
-                  - script.execute: lightTest
-
-  - id: toggle_prevent_sleep
-    then:
-      - if:
-          condition:
-            switch.is_on: prevent_sleep
-          then:
-            - switch.turn_off: prevent_sleep
-            # on_turn_off releases sleep at once, which sleeps instantly once
-            # run_duration has passed; give the normal window instead
-            - lambda: 'id(deep_sleep_1).prevent_deep_sleep();'
-            - script.execute:
-                id: sleep_mode_feedback
-                awake: false
-            - script.execute: sleep_grace_period
-          else:
-            # on_turn_on blocks sleep
-            - switch.turn_on: prevent_sleep
-            - script.stop: sleep_grace_period
-            - script.execute:
-                id: sleep_mode_feedback
-                awake: true
-
-  # Whole ornament: white for 3s = stays awake (Prevent Sleep on), purple
-  # fading out = sleep allowed. Not red (factory fail), green (LED check)
-  # or blue (Improv blink).
-  - id: sleep_mode_feedback
-    # restart: a quick second toggle shows the newest state
-    mode: restart
-    parameters:
-      awake: bool
-    then:
-      - script.stop: statusCheck
-      - script.stop: lightTest
-      # Clear first: stop fires on_finished_playback, which would sleep
-      - lambda: "id(song_active) = false;"
-      - rtttl.stop:
-      - light.turn_off: all_lights
-      - lambda: |-
-          for (auto *zone : {id(body_light), id(mouth_light), id(eyes_light), id(nose_light), id(hat_light)}) {
-            auto call = zone->turn_on();
-            call.set_effect("None");
-            call.set_transition_length(0);
-            call.set_brightness(0.6f);
-            if (awake) {
-              call.set_rgb(1.0f, 1.0f, 1.0f);
-            } else {
-              call.set_rgb(0.6f, 0.0f, 1.0f);
-            }
-            call.perform();
-          }
-      - if:
-          condition:
-            lambda: "return awake;"
-          then:
-            - delay: 3s
-            # A song pressed meanwhile keeps its lights
-            - if:
-                condition:
-                  lambda: "return !id(song_active);"
-                then:
-                  - script.execute: all_lights_off
-          else:
-            - delay: 500ms
-            - lambda: |-
-                // A song pressed meanwhile keeps its lights
-                if (id(song_active))
-                  return;
-                for (auto *zone : {id(body_light), id(mouth_light), id(eyes_light), id(nose_light), id(hat_light)}) {
-                  auto call = zone->turn_off();
-                  call.set_transition_length(2500);
-                  call.perform();
-                }
-            # Running until the fade ends keeps the Improv blink off the hat
-            - delay: 2500ms
-
+                  - lambda: "id(setup_closed) = !id(light_sleep).usb_connected();"
+                  - wifi.enable:
+                  - delay: 20s
+                  # A slow connection gets longer, if the network was found
+                  - if:
+                      condition:
+                        lambda: |-
+                          const auto &found = id(wifi_component).get_scan_result();
+                          return !found.empty() && found[0].get_matches();
+                      then:
+                        - delay: 60s
 
 packages:
   core: !include Core.yaml

@@ -10,22 +10,19 @@ esphome:
     name: "ApolloAutomation.H-3D"
     version: "${version}"
 
-  # Must match H-3.yaml.
   min_version: 2026.10.0
   on_boot:
-    # Prevent Sleep is ALWAYS_OFF; no timer wake
-
-    # Decoding lives in Core.yaml's wake_decoder
     - priority: -100
       then:
         - script.execute: wake_decoder
-
     - priority: -10
       then:
         - if:
             condition:
               - lambda: "return id(runTest);"
             then:
+              # Holds sleep off for the 5s; testScript hands it back
+              - deep_sleep.prevent: deep_sleep_1
               - script.execute: testScript
   on_shutdown:
     - light.turn_off: all_lights
@@ -35,10 +32,10 @@ esphome:
     - light.turn_off: nose_light
     - light.turn_off: hat_light
 
-# 15s bounds cold power-on; button wakes keep 90s
 substitutions:
-  run_duration_default: "15s"
-  timer_wake_enabled: "false"
+  run_duration_gpio: "90s"
+  # Hold confirm after first real state
+  wake_hold_confirm: "400ms"
 
 # Skips boot image validation; USB recovery only
 esp32:
@@ -54,23 +51,75 @@ safe_mode:
 logger:
   baud_rate: 0
 
-switch:
-  - platform: template
-    name: "Prevent Sleep"
-    id: prevent_sleep
-    icon: mdi:sleep
-    restore_mode: ALWAYS_OFF
-    optimistic: true
-    entity_category: "config"
+deep_sleep:
+  id: deep_sleep_1
+  # No sleep_duration: only a button wakes it
+  run_duration:
+    # 15s bounds cold power-on; button wakes keep 90s
+    default: 15s
+    gpio_wakeup_reason: ${run_duration_gpio}
+  esp32_ext1_wakeup:
+    mode: ANY_HIGH
+    pins:
+      # GPIO4 and GPIO5 are C6 strapping pins; the buttons drive them through
+      # internal pulldowns, not external resistors, so the warning does not apply
+      - number: GPIO4
+        allow_other_uses: true
+        ignore_strapping_warning: true
+      - number: GPIO5
+        allow_other_uses: true
+        ignore_strapping_warning: true
+      - number: GPIO7
+        allow_other_uses: true
+
+globals:
+  # Which button woke us (0 = none)
+  - id: wake_button
+    type: uint8_t
+    restore_value: no
+    initial_value: '0'
+  # Set by a BOOT hold
+  - id: prevent_sleep
+    type: bool
+    restore_value: no
+    initial_value: "false"
+
+binary_sensor:
+  # The wake pins are shared with deep_sleep
+  - id: !extend back_button_1
+    pin:
+      allow_other_uses: true
+  - id: !extend back_button_2
+    pin:
+      allow_other_uses: true
+  - id: !extend back_button_3
+    pin:
+      allow_other_uses: true
+  # BOOT held for 3s or more: stay awake
+  - id: !extend reset_button
+    on_release:
+      then:
+        - if:
+            condition:
+              lambda: 'return (millis() - id(button_press_timestamp)) >= 3000;'
+            then:
+              - lambda: "id(prevent_sleep) = true;"
+              - deep_sleep.prevent: deep_sleep_1
 
 script:
-  # Short BOOT press: status, then light test. No triple press here
-  - id: boot_short_press
+  # Added to the end of Core.yaml's scripts
+  - id: !extend song_ended
     then:
-      # script.wait, not delay(): delay blocks loop()
-      - script.execute: statusCheck
-      - script.wait: statusCheck
-      - script.execute: lightTest
+      - script.execute: ShouldSleep
+  - id: !extend end_first_boot
+    then:
+      - script.execute: sleep_grace_period
+  # No grace period: nothing was pressed, so sleep follows run_duration as on
+  # any other boot
+  - id: !extend testScript
+    then:
+      - script.execute: resumeSleep
+
   # 80%, as the light test: readable under the 40% cap
   - id: statusCheck
     then:
@@ -86,24 +135,124 @@ script:
     then:
       - if:
           condition:
-            or:
-              - switch.is_on: prevent_sleep
+            lambda: "return !id(prevent_sleep);"
           then:
-            - lambda: |-
-                ESP_LOGW("Apollo", "Preventing Deep Sleep Due To OTA On Boot");
-                id(deep_sleep_1).prevent_deep_sleep();
-          else:
-            - deep_sleep.enter:
-                id: deep_sleep_1
-  # No ota_mode; H-3D has no api/wifi
+            - deep_sleep.enter: deep_sleep_1
   - id: resumeSleep
     then:
       - if:
           condition:
-            switch.is_off: prevent_sleep
+            lambda: "return !id(prevent_sleep);"
           then:
-            - lambda: |-
-                id(deep_sleep_1).allow_deep_sleep();
+            - deep_sleep.allow: deep_sleep_1
+
+  # Delays sleep release so the press gets a window
+  - id: sleep_grace_period
+    # restart: a second execute must extend the window
+    mode: restart
+    then:
+      - delay: ${run_duration_gpio}
+      - script.execute: resumeSleep
+
+  # Wake decoding; hold gesture, not double-click
+  - id: wake_decoder
+    then:
+      - lambda: |-
+          const uint64_t wake = esp_sleep_get_ext1_wakeup_status();
+          // ext1 mask bit N == GPIO N
+          if (wake & (1 << 7))
+            id(wake_button) = 1;
+          else if (wake & (1 << 5))
+            id(wake_button) = 2;
+          else if (wake & (1 << 4))
+            id(wake_button) = 3;
+      - if:
+          condition:
+            lambda: 'return id(wake_button) == 2;'
+          then:
+            - wait_until:
+                condition:
+                  lambda: 'return id(back_button_2).has_state();'
+                timeout: 250ms
+            - if:
+                condition:
+                  binary_sensor.is_on: back_button_2
+                then:
+                  - wait_until:
+                      condition:
+                        binary_sensor.is_off: back_button_2
+                      timeout: ${wake_hold_confirm}
+                  - if:
+                      condition:
+                        binary_sensor.is_on: back_button_2
+                      then:
+                        - button.press: btn_play_song_6
+                      else:
+                        - button.press: btn_play_song_2
+                else:
+                  - button.press: btn_play_song_2
+      - if:
+          condition:
+            lambda: 'return id(wake_button) == 1;'
+          then:
+            # Timeout is a dead-man switch to song 1
+            - wait_until:
+                condition:
+                  lambda: 'return id(back_button_1).has_state();'
+                timeout: 250ms
+            - if:
+                condition:
+                  binary_sensor.is_on: back_button_1
+                then:
+                  # Releasing early ends this wait
+                  - wait_until:
+                      condition:
+                        binary_sensor.is_off: back_button_1
+                      timeout: ${wake_hold_confirm}
+                  - if:
+                      condition:
+                        binary_sensor.is_on: back_button_1
+                      then:
+                        - button.press: btn_play_song_4
+                      else:
+                        - button.press: btn_play_song_1
+                else:
+                  - button.press: btn_play_song_1
+      - if:
+          condition:
+            lambda: 'return id(wake_button) == 3;'
+          then:
+            - wait_until:
+                condition:
+                  lambda: 'return id(back_button_3).has_state();'
+                timeout: 250ms
+            - if:
+                condition:
+                  binary_sensor.is_on: back_button_3
+                then:
+                  - wait_until:
+                      condition:
+                        binary_sensor.is_off: back_button_3
+                      timeout: ${wake_hold_confirm}
+                  - if:
+                      condition:
+                        binary_sensor.is_on: back_button_3
+                      then:
+                        - button.press: btn_play_song_5
+                      else:
+                        - button.press: btn_play_song_3
+                else:
+                  - button.press: btn_play_song_3
+      # Armed after the gesture resolves; never cuts a first-boot arm short
+      - if:
+          condition:
+            lambda: 'return id(wake_button) != 0 && !id(swallow_button_action);'
+          then:
+            - lambda: "id(swallow_button_action) = true;"
+            # 2s: no double-click on wake, and every wake pays it
+            - script.execute:
+                id: swallow_clear
+                window_ms: 2000
 
 packages:
   core: !include Core.yaml
