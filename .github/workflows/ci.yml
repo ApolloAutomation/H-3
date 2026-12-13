@@ -16,4 +16,9 @@ jobs:
       yaml-files: |
         Integrations/ESPHome/H-3.yaml
         Integrations/ESPHome/H-3D.yaml
+      # TODO: remove once ESPHome 2026.12 is stable; back to the default versions.
+      # Not "beta": that tag can point at the latest 2026.11 patch release.
+      esphome-versions: |
+        2026.12.0b3
+        dev
 
