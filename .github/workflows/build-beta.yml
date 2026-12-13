@@ -56,7 +56,9 @@ jobs:
     uses: esphome/workflows/.github/workflows/build.yml@e1432c7b31fec7d24a13dc192953ebac836ed98a # 2026.10.3
     with:
       files: ${{ matrix.yaml }}
-      esphome-version: stable
+      # TODO: back to stable once ESPHome 2026.12 is released. Not "beta": that
+      # tag can point at the latest 2026.11 patch release.
+      esphome-version: 2026.12.0b3
       combined-name: ${{ matrix.name }}
       release-version: ${{ needs.version.outputs.v }}
 

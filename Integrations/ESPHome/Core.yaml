@@ -1,16 +1,11 @@
 substitutions:
-  version: "26.11.15.1"
+  version: "26.12.12.1"
 
   # Brightness cap on all 37 LEDs, the H-2's 40%. H-3.yaml's LED Brightness
   # slider changes it at runtime; H-3D keeps it fixed
   led_max_brightness: "40"
 
-  run_duration_default: "90s"
-  run_duration_gpio: "90s"
-  timer_wake_enabled: "true"
-  # Hold confirm after first real state
-  wake_hold_confirm: "400ms"
-  # Awake equivalent; must exceed 1s ceiling
+  # Song button hold; must exceed the 1s click ceiling
   hold_gesture_length: "1.2s"
 
 esp32:
@@ -25,19 +20,28 @@ output:
     pin: GPIO6
     id: buzzer
     max_power: 50%
+    # Only matters for play_buzzer, as songs light the LEDs anyway
+    power_supply: led_power
+
+# GPIO18 feeds the LEDs, which draw about 12 mA from the batteries even when
+# dark. On 20 ms before the first lit frame, off once all 37 have been dark
+# for 3 s, so effects with short dark gaps do not cycle it.
+power_supply:
+  - id: led_power
+    pin: GPIO18
+    enable_time: 20ms
+    keep_on_time: 3s
 
 rtttl:
   id: rtttl_buzzer
   output: buzzer
-  # song_active guards play_buzzer from sleeping
+  # song_active is false for play_buzzer
   on_finished_playback:
     - if:
         condition:
           - lambda: 'return id(song_active);'
         then:
-          - lambda: "id(song_active) = false;"
-          - script.execute: all_lights_off
-          - script.execute: ShouldSleep
+          - script.execute: song_ended
 
 globals:
   - id: cycleCounter
@@ -62,43 +66,10 @@ globals:
     type: bool
     restore_value: no
     initial_value: "false"
-  # Which button woke us (0 = none)
-  - id: wake_button
-    type: uint8_t
-    restore_value: no
-    initial_value: '0'
-
-deep_sleep:
-  id: deep_sleep_1
-  # sleep_duration set per variant, not here
-  run_duration:
-    default: ${run_duration_default}
-    gpio_wakeup_reason: ${run_duration_gpio}
-  esp32_ext1_wakeup:
-    mode: ANY_HIGH
-    pins:
-      # GPIO4 and GPIO5 are C6 strapping pins; the buttons drive them through
-      # internal pulldowns, not external resistors, so the warning does not apply
-      - number: GPIO4
-        allow_other_uses: true
-        ignore_strapping_warning: true
-      - number: GPIO5
-        allow_other_uses: true
-        ignore_strapping_warning: true
-      - number: GPIO7
-        allow_other_uses: true
 
 switch:
   - platform: factory_reset
     id: factory_reset_switch
-    internal: true
-
-  - platform: gpio
-    pin: GPIO18
-    name: "Accessory Power"
-    id: accessory_power
-    restore_mode: ALWAYS_ON
-    setup_priority: 2000
     internal: true
 
 button:
@@ -153,32 +124,6 @@ button:
 
 number:
   - platform: template
-    name: "Sleep Duration"
-    id: deep_sleep_sleep_duration
-    # 1, not 0: a 0us timer wake loops forever
-    min_value: 1
-    max_value: 800
-    step: 1
-    mode: box
-    update_interval: never
-    optimistic: true
-    restore_value: true
-    initial_value: 24
-    icon: "mdi:arrow-collapse-right"
-    entity_category: "config"
-    device_class: duration
-    unit_of_measurement: "h"
-    on_value:
-      then:
-        - lambda: |-
-            // Fires at boot too, via TemplateNumber::setup(). Both guards are
-            // load-bearing: set_sleep_duration(0) arms a 0us timer wake, i.e. an
-            // unrecoverable boot loop, and timer_wake_enabled is false on H-3D.
-            if (${timer_wake_enabled} && x > 0) {
-              id(deep_sleep_1).set_sleep_duration((uint32_t) (x * 60 * 60 * 1000));
-            }
-
-  - platform: template
     name: Volume
     id: volume_control
     min_value: 0
@@ -190,15 +135,10 @@ number:
     entity_category: "config"
     optimistic: true
     restore_value: true
+    # Nothing to poll, and it would wake the chip; same for the song texts
+    update_interval: never
     on_value:
       - lambda: id(rtttl_buzzer).set_gain(pow(x / 100.0f, 3));
-
-text_sensor:
-  - platform: template
-    id: wakeup_button_pressed
-    name: "Wake-up Button Pressed"
-    icon: "mdi:gesture-tap-button"
-    entity_category: "diagnostic"
 
 text:
   - platform: template
@@ -209,6 +149,7 @@ text:
     restore_value: true
     mode: text
     optimistic: true
+    update_interval: never
     initial_value: "Snowman:d=8,o=5,b=200:2g,4e.,f,4g,2c6,b,c6,4d6,4c6,4b,a,2g.,b,c6,4d6,4c6,4b,a,a,g,4c6,4e.,g,a,4g,4f,4e,4d,2c.,4c,4a,4a,4c6,4c6,4b,4a,4g,4e,4f,4a,4g,4f,2e.,4e,4d,4d,4g,4g,4b,4b,4d6,d6,b,4d6,4c6,4b,4a,4g,4p,2g"
   - platform: template
     name: "Song Text 2"
@@ -218,6 +159,7 @@ text:
     restore_value: true
     mode: text
     optimistic: true
+    update_interval: never
     initial_value: "rudolph:d=4,o=5,b=125:8g.,16a,8p,16g.,e,c6,a,2g.,8g.,16a,8g.,16a,g,c6,1b,8f.,16g,8p,16f.,d,b,a,2g.,8g.,16a,8g.,16a,g,a,1e,8g.,16a,8p,16g.,e,c6,a,1g,8g.,16a,8g.,16a,g,c6,1b,8f.,16g,8p,16f.,d,b,a,1g,8g.,16a,8g.,16a,g,d6,2c6"
   - platform: template
     name: "Song Text 3"
@@ -227,6 +169,7 @@ text:
     restore_value: true
     mode: text
     optimistic: true
+    update_interval: never
     initial_value: "jingle:d=8,o=5,b=120:e6,e6,e6.,16p,e6,e6,e6.,16p,e6,g6,c6.,16d6,e6.,p,f6,f6,f6.,16f6,f6,e6,e6,16e6,16e6,e6,d6,d6,e6,d6.,16p,g6,p,e6,e6,e6.,16p,e6,e6,e6.,16p,e6,g6,c6.,16d6,2e6,f6,f6,f6.,16f6,f6,e6,e6,16e6,16e6,g6,g6,f6,d6,2c6"
   - platform: template
     name: "Song Text 4"
@@ -236,6 +179,7 @@ text:
     restore_value: true
     mode: text
     optimistic: true
+    update_interval: never
     initial_value: "bluechristmas:d=4,o=5,b=90:8c,f,g,1a,16a,16g,16a,2g,f,e,2g.,c,g.,8a,2a#.,16a#,16c6,16a#,32c6,16a#,2a.,g,f,2a,8a,8a#,8a,2c6.,8a#,c6,8a#.,2a,2c6.,8a#,8a.,2g,g,1a,2a,g,8f,2a,g,f,e,e,f,f#,g."
   - platform: template
     name: "Song Text 5"
@@ -245,6 +189,7 @@ text:
     restore_value: true
     mode: text
     optimistic: true
+    update_interval: never
     # Hook looped 3x; 247 of 254 NVS chars
     initial_value: "Barbie Girl:o=5,d=8,b=125,b=125:g#,e,g#,c#6,4a,4p,f#,d#,f#,b,4g#,f#,e,4p,e,c#,4f#,4c#,4p,f#,e,4g#,4f#,4p,g#,e,g#,c#6,4a,4p,f#,d#,f#,b,4g#,f#,e,4p,e,c#,4f#,4c#,4p,f#,e,4g#,4f#,4p,g#,e,g#,c#6,4a,4p,f#,d#,f#,b,4g#,f#,e,4p,e,c#,4f#,4c#,4p,f#,e,4g#,4f#"
   - platform: template
@@ -255,6 +200,7 @@ text:
     restore_value: true
     mode: text
     optimistic: true
+    update_interval: never
     # Frozen chorus; song 1 is a different tune
     initial_value: "BuildASnowman:d=8,o=5,b=136:g,g,g,d,g,b,4a,2b,8p,g,g,d,g,b,2a,4p,g,g,g,d,g,b,4a,2b,8p,g,g,g,g,d,g,b,4a,1g"
 
@@ -279,26 +225,17 @@ binary_sensor:
             condition:
               lambda: 'return (millis() - id(button_press_timestamp)) >= 10000;'
             then:
-              # Stay awake through the reset, as AIR-1
-              - switch.turn_on: prevent_sleep
               # Remove Wifi
               - switch.turn_on: factory_reset_switch
             else:
               - if:
                   condition:
-                    lambda: 'return (millis() - id(button_press_timestamp)) >= 3000;'
-                  then:
-                    # Explicit prevent call is for H-3D
-                    - switch.turn_on: prevent_sleep
-                    - lambda: 'id(deep_sleep_1).prevent_deep_sleep();'
-                  else:
                     # Only this branch swallowed; reset always works
-                    - if:
-                        condition:
-                          lambda: 'return !id(swallow_button_action);'
-                        then:
-                          # Per variant: H-3 counts triple presses
-                          - script.execute: boot_short_press
+                    lambda: |-
+                      return (millis() - id(button_press_timestamp)) < 3000 &&
+                             !id(swallow_button_action);
+                  then:
+                    - script.execute: boot_short_press
 
   # H-3 Individual Song Buttons (3 buttons)
   - platform: gpio
@@ -308,7 +245,6 @@ binary_sensor:
       mode:
         input: true
         pulldown: true
-      allow_other_uses: true
     name: "Song Button 1"
     entity_category: "diagnostic"
     # Debounce required by multi-click patterns
@@ -359,7 +295,6 @@ binary_sensor:
       mode:
         input: true
         pulldown: true
-      allow_other_uses: true
       ignore_strapping_warning: true
     name: "Song Button 2"
     entity_category: "diagnostic"
@@ -410,7 +345,6 @@ binary_sensor:
       mode:
         input: true
         pulldown: true
-      allow_other_uses: true
       ignore_strapping_warning: true
     name: "Song Button 3"
     entity_category: "diagnostic"
@@ -475,6 +409,7 @@ light:
   # a whole-ornament effect renders across all 37 pixels.
   - platform: esp32_rmt_led_strip
     id: all_lights
+    power_supply: led_power
     name: "All Lights"
     pin: GPIO3
     # Partitions apply their own correction, so each carries the cap
@@ -842,6 +777,12 @@ script:
       - light.turn_off: nose_light
       - light.turn_off: hat_light
 
+  # End of a song that was not cut short by another one
+  - id: song_ended
+    then:
+      - lambda: "id(song_active) = false;"
+      - script.execute: all_lights_off
+
   # A press during the first-boot green ends it early; no-op once clear
   - id: dismiss_first_boot
     then:
@@ -849,24 +790,32 @@ script:
           condition:
             lambda: "return id(runTest);"
           then:
-            # Its timeout would otherwise blank a song and release sleep
-            - script.stop: testScript
-            - lambda: "id(runTest) = false;"
-            - script.execute: all_lights_off
-            - lambda: "id(swallow_button_action) = true;"
-            # 3s: a slow double-click resolves at 2.6s; once per install
-            - script.execute:
-                id: swallow_clear
-                window_ms: 3000
-            - script.execute: sleep_grace_period
+            - script.execute: end_first_boot
 
-  # Delays sleep release so the press gets a window
-  - id: sleep_grace_period
-    # restart: a second execute must extend the window
-    mode: restart
+  - id: end_first_boot
     then:
-      - delay: ${run_duration_gpio}
-      - script.execute: resumeSleep
+      # Its timeout would otherwise blank a song
+      - script.stop: testScript
+      - lambda: "id(runTest) = false;"
+      - script.execute: all_lights_off
+      - lambda: "id(swallow_button_action) = true;"
+      # 3s: a slow double-click resolves at 2.6s; once per install
+      - script.execute:
+          id: swallow_clear
+          window_ms: 3000
+
+  # Short BOOT press: status, then light test. statusCheck is per variant
+  - id: boot_short_press
+    then:
+      # Under 30ms is contact bounce; GPIO9 has no debounce filter
+      - if:
+          condition:
+            lambda: 'return (millis() - id(button_press_timestamp)) >= 30;'
+          then:
+            # script.wait, not delay(): delay blocks loop()
+            - script.execute: statusCheck
+            - script.wait: statusCheck
+            - script.execute: lightTest
 
   # Drops button actions until window_ms after the latest arm
   - id: swallow_clear
@@ -878,130 +827,9 @@ script:
       - delay: !lambda 'return window_ms;'
       - lambda: "id(swallow_button_action) = false;"
 
-  # Shared wake decoding; hold gesture, not double-click
-  - id: wake_decoder
-    then:
-      - lambda: |-
-          uint64_t wake = esp_sleep_get_ext1_wakeup_status();
-          id(wake_button) = 0;
-
-          if (wake != 0) {
-            uint32_t low = (uint32_t)(wake & 0xFFFFFFFFULL);
-            ESP_LOGI("Apollo", "Deep sleep wake detected, wake status: 0x%llx", wake);
-            // ext1 mask bit N == GPIO N. Button 1 = GPIO7, 2 = GPIO5, 3 = GPIO4.
-            if ((low) & (1<<(7))) {
-              id(wake_button) = 1;
-              id(wakeup_button_pressed).publish_state("1");
-            }
-            else if ((low) & (1<<(5))) {
-              id(wake_button) = 2;
-              id(wakeup_button_pressed).publish_state("2");
-            }
-            else if ((low) & (1<<(4))) {
-              id(wake_button) = 3;
-              id(wakeup_button_pressed).publish_state("3");
-            }
-            else {
-              id(wakeup_button_pressed).publish_state("0");
-            }
-          }
-          else {
-            if (id(wakeup_button_pressed).state == "") {
-              ESP_LOGI("Apollo", "No wake source detected, setting to 0");
-              id(wakeup_button_pressed).publish_state("0");
-            }
-          }
-      - if:
-          condition:
-            lambda: 'return id(wake_button) == 2;'
-          then:
-            - wait_until:
-                condition:
-                  lambda: 'return id(back_button_2).has_state();'
-                timeout: 250ms
-            - if:
-                condition:
-                  binary_sensor.is_on: back_button_2
-                then:
-                  - wait_until:
-                      condition:
-                        binary_sensor.is_off: back_button_2
-                      timeout: ${wake_hold_confirm}
-                  - if:
-                      condition:
-                        binary_sensor.is_on: back_button_2
-                      then:
-                        - button.press: btn_play_song_6
-                      else:
-                        - button.press: btn_play_song_2
-                else:
-                  - button.press: btn_play_song_2
-      - if:
-          condition:
-            lambda: 'return id(wake_button) == 1;'
-          then:
-            # Timeout is a dead-man switch to song 1
-            - wait_until:
-                condition:
-                  lambda: 'return id(back_button_1).has_state();'
-                timeout: 250ms
-            - if:
-                condition:
-                  binary_sensor.is_on: back_button_1
-                then:
-                  # Releasing early ends this wait
-                  - wait_until:
-                      condition:
-                        binary_sensor.is_off: back_button_1
-                      timeout: ${wake_hold_confirm}
-                  - if:
-                      condition:
-                        binary_sensor.is_on: back_button_1
-                      then:
-                        - button.press: btn_play_song_4
-                      else:
-                        - button.press: btn_play_song_1
-                else:
-                  - button.press: btn_play_song_1
-      - if:
-          condition:
-            lambda: 'return id(wake_button) == 3;'
-          then:
-            - wait_until:
-                condition:
-                  lambda: 'return id(back_button_3).has_state();'
-                timeout: 250ms
-            - if:
-                condition:
-                  binary_sensor.is_on: back_button_3
-                then:
-                  - wait_until:
-                      condition:
-                        binary_sensor.is_off: back_button_3
-                      timeout: ${wake_hold_confirm}
-                  - if:
-                      condition:
-                        binary_sensor.is_on: back_button_3
-                      then:
-                        - button.press: btn_play_song_5
-                      else:
-                        - button.press: btn_play_song_3
-                else:
-                  - button.press: btn_play_song_3
-      # Armed after the gesture resolves; never cuts a first-boot arm short
-      - if:
-          condition:
-            lambda: 'return id(wake_button) != 0 && !id(swallow_button_action);'
-          then:
-            - lambda: "id(swallow_button_action) = true;"
-            # 2s: no double-click on wake, and every wake pays it
-            - script.execute:
-                id: swallow_clear
-                window_ms: 2000
-
   - id: play_song_1
     then:
-      # Clear first: stop fires on_finished_playback, which would sleep
+      # Clear first: stop fires on_finished_playback, which ends the song
       - lambda: "id(song_active) = false;"
       # Must stop first because Rtttl::play() returns early while a song is running
       - rtttl.stop:
@@ -1040,7 +868,7 @@ script:
 
   - id: play_song_2
     then:
-      # Clear first: stop fires on_finished_playback, which would sleep
+      # Clear first: stop fires on_finished_playback, which ends the song
       - lambda: "id(song_active) = false;"
       # Must stop first because Rtttl::play() returns early while a song is running
       - rtttl.stop:
@@ -1079,7 +907,7 @@ script:
 
   - id: play_song_3
     then:
-      # Clear first: stop fires on_finished_playback, which would sleep
+      # Clear first: stop fires on_finished_playback, which ends the song
       - lambda: "id(song_active) = false;"
       # Must stop first because Rtttl::play() returns early while a song is running
       - rtttl.stop:
@@ -1118,7 +946,7 @@ script:
 
   - id: play_song_4
     then:
-      # Clear first: stop fires on_finished_playback, which would sleep
+      # Clear first: stop fires on_finished_playback, which ends the song
       - lambda: "id(song_active) = false;"
       # Must stop first because Rtttl::play() returns early while a song is running
       - rtttl.stop:
@@ -1157,7 +985,7 @@ script:
 
   - id: play_song_5
     then:
-      # Clear first: stop fires on_finished_playback, which would sleep
+      # Clear first: stop fires on_finished_playback, which ends the song
       - lambda: "id(song_active) = false;"
       # Must stop first because Rtttl::play() returns early while a song is running
       - rtttl.stop:
@@ -1196,7 +1024,7 @@ script:
 
   - id: play_song_6
     then:
-      # Clear first: stop fires on_finished_playback, which would sleep
+      # Clear first: stop fires on_finished_playback, which ends the song
       - lambda: "id(song_active) = false;"
       # Must stop first because Rtttl::play() returns early while a song is running
       - rtttl.stop:
@@ -1235,7 +1063,7 @@ script:
 
   - id: play_song_x
     then:
-      # Clear first: stop fires on_finished_playback, which would sleep
+      # Clear first: stop fires on_finished_playback, which ends the song
       - lambda: "id(song_active) = false;"
       # Must stop first because Rtttl::play() returns early while a song is running
       - rtttl.stop:
@@ -1276,9 +1104,7 @@ script:
   # its own. A press during the 5s ends it early via dismiss_first_boot.
   - id: testScript
     then:
-      # Holds sleep off for the 5s; resumeSleep below hands it back
       # 80% as on the H-2: under the 40% cap it stays visible at the bench
-      - lambda: "id(deep_sleep_1).prevent_deep_sleep();"
       - light.turn_on:
           id: body_light
           brightness: 80%
@@ -1317,9 +1143,6 @@ script:
             lambda: 'return !id(song_active);'
           then:
             - script.execute: all_lights_off
-      # No swallow and no grace period: nothing was pressed, so sleep
-      # follows run_duration as on any other boot
-      - script.execute: resumeSleep
 
   # Manual zone check; never touches runTest
   - id: lightTest
